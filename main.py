@@ -4,6 +4,8 @@ import asyncio, html, json, logging, os, random, sqlite3, sys, time
 import chess
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.filters import Command
+from aiogram.types import (BotCommandScopeAllChatAdministrators, BotCommandScopeAllGroupChats,
+                           BotCommandScopeAllPrivateChats, BotCommandScopeChat, BotCommandScopeDefault)
 from aiogram.types import BotCommand, CallbackQuery, Message, WebAppInfo
 from aiogram.types import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb
 
@@ -184,11 +186,65 @@ def replay(kind, moves):
         res = "draw"
     return board, int(side == "b"), res
 
+# ---------- Kompyuter raqib ----------
+VALUES = {1: 1, 2: 3, 3: 3.2, 4: 5, 5: 9, 6: 0}
+
+def chess_score(b, depth, alpha, beta):
+    """Navbatdagi tomon foydasiga baho (negamax, alpha-beta)."""
+    if b.is_checkmate():
+        return -1000 - depth
+    if b.is_stalemate() or b.is_insufficient_material():
+        return 0
+    if depth == 0:
+        return sum(VALUES[p.piece_type] * (1 if p.color == b.turn else -1)
+                   for p in b.piece_map().values())
+    for m in sorted(b.legal_moves, key=b.is_capture, reverse=True):
+        b.push(m)
+        alpha = max(alpha, -chess_score(b, depth - 1, -beta, -alpha))
+        b.pop()
+        if alpha >= beta:
+            break
+    return alpha
+
+def checkers_score(board, side, depth, alpha, beta):
+    moves = legal(board, side)
+    if not moves:
+        return -1000 - depth
+    if depth == 0:
+        return sum((3 if v.isupper() else 1) * (1 if v.lower() == side else -1)
+                   for v in board.values())
+    for path, taken in moves:
+        after = dict(board)
+        apply(after, path, taken)
+        alpha = max(alpha, -checkers_score(after, "b" if side == "w" else "w", depth - 1,
+                                           -beta, -alpha))
+        if alpha >= beta:
+            break
+    return alpha
+
+def bot_move(kind, moves):
+    board, turn, _ = replay(kind, moves)
+    if kind == "chess":
+        def score(m):
+            board.push(m)
+            value = -chess_score(board, 2, -9999, 9999)
+            board.pop()
+            return value + random.random() / 10
+        return max(board.legal_moves, key=score).uci()
+    side = "wb"[turn]
+    def score(move):
+        after = dict(board)
+        apply(after, *move)
+        return -checkers_score(after, "b" if side == "w" else "w", 3, -9999, 9999) + random.random() / 10
+    return notation(*max(legal(board, side), key=score))
+
 # ---------- O'yin ----------
 selected = {}  # (game_id, user_id) -> tanlangan yo'l
 router = Router()
 
 def name(uid):
+    if uid == 0:
+        return "🤖 Bot"
     row = one("SELECT name FROM users WHERE id=?", uid)
     return html.escape(row["name"]) if row else "—"
 
@@ -202,6 +258,8 @@ def finish(gid, result):
              result, gid).rowcount:
         return
     g = one("SELECT * FROM games WHERE id=?", gid)
+    if 0 in (g["white"], g["black"]):
+        return  # botga qarshi o'yin reytingga ta'sir qilmaydi
     w, b = stat(g["white"], g["kind"]), stat(g["black"], g["kind"])
     score = {"white": 1, "black": 0, "draw": .5}[result]
     delta = 32 * (score - 1 / (1 + 10 ** ((b["rating"] - w["rating"]) / 400)))
@@ -319,6 +377,12 @@ async def commit(c, gid, ply, move):
     res = replay(g["kind"], moves)[2]
     if res:
         finish(gid, res)
+    elif g["black"] == 0:
+        moves.append(bot_move(g["kind"], moves))
+        q("UPDATE games SET moves=?, ts=? WHERE id=?", json.dumps(moves), time.time(), gid)
+        res = replay(g["kind"], moves)[2]
+        if res:
+            finish(gid, res)
     await c.answer()
     await refresh(c, gid)
 
@@ -356,6 +420,8 @@ async def open_room(m, kind, white):
     clock = int(setting("clock", CLOCK))
     gid = q("INSERT INTO games(chat,kind,white,tw,tb) VALUES(?,?,?,?,?)",
             m.chat.id, kind, white, clock, clock).lastrowid
+    if m.chat.type == "private":  # botga qarshi
+        q("UPDATE games SET black=0, status='active', ts=? WHERE id=?", time.time(), gid)
     text, kb = view(gid)
     await m.answer(text, reply_markup=kb, parse_mode="HTML")
 
@@ -381,6 +447,8 @@ async def buttons(c: CallbackQuery):
     elif action == "resign":
         finish(gid, "black" if uid == g["white"] else "white")
     elif action == "draw":
+        if g["black"] == 0:
+            return await c.answer("Bot durangga rozi emas", show_alert=True)
         if g["offer"] is None or g["offer"] == uid:
             q("UPDATE games SET offer=? WHERE id=?", uid, gid)
             return await c.answer("Durang taklif qilindi. Raqib ham 🤝 bossa, qabul bo‘ladi",
@@ -406,7 +474,8 @@ async def buttons(c: CallbackQuery):
     await refresh(c, gid)
 
 # ---------- Buyruqlar ----------
-HELP = """Hamma uchun: /chess /checkers /newgame /join /leave /play /profile /rating
+HELP = """Shaxsiy chatda /chess yoki /checkers botga qarshi (reytingsiz).
+Hamma uchun: /chess /checkers /newgame /join /leave /play /profile /rating
 /stats /leaderboard /history /rules
 (/leave boshlangan o‘yinda taslim hisoblanadi)
 
@@ -422,309 +491,4 @@ async def help_cmd(m: Message):
 
 @router.message(Command("rules"))
 async def rules(m: Message):
-    await m.answer("Vaqt 10+0. Shaxmat: FIDE yurishlari. Rus shashkasi: urish majburiy, "
-                   "oddiy dona orqaga ham uradi, damka uzoqqa yuradi.")
-
-@router.message(Command("play"))
-async def play(m: Message):
-    button = (Btn(text="Mini App", web_app=WebAppInfo(url=APP_URL))
-              if m.chat.type == "private" else Btn(text="Saytni ochish", url=APP_URL))
-    await m.answer("O‘yin:", reply_markup=Kb(inline_keyboard=[[button]]))
-
-@router.message(Command("chess", "checkers"))
-async def new_game(m: Message, command):
-    if m.chat.type == "private":
-        return await m.answer("Botni guruhga qo‘shing va buyruqni o‘sha yerda yuboring.")
-    if muted(m.chat.id, m.from_user.id):
-        return await m.answer("Siz vaqtincha cheklangansiz")
-    await open_room(m, command.command, m.from_user.id)
-
-@router.message(Command("profile", "rating", "stats"))
-async def profile(m: Message):
-    lines = []
-    for kind, title in NAMES.items():
-        s = stat(m.from_user.id, kind)
-        lines.append(f"{title}: {s['rating']:.0f} | G‘{s['w']} M{s['l']} D{s['d']}")
-    await m.answer("\n".join(lines))
-
-@router.message(Command("leaderboard"))
-async def top(m: Message):
-    out = []
-    for kind, title in NAMES.items():
-        rows = q("SELECT * FROM stats WHERE kind=? AND w+l+d>0 ORDER BY rating DESC LIMIT 10",
-                 kind).fetchall()
-        out.append(f"<b>{title}</b>\n" + ("\n".join(
-            f"{i}. {name(s['uid'])} — {s['rating']:.0f}" for i, s in enumerate(rows, 1)) or "—"))
-    await m.answer("\n\n".join(out), parse_mode="HTML")
-
-@router.message(Command("history"))
-async def history(m: Message):
-    u = m.from_user.id
-    rows = q("SELECT * FROM games WHERE status='done' AND (white=? OR black=?) "
-             "ORDER BY id DESC LIMIT 10", u, u).fetchall()
-    res = {"white": "1-0", "black": "0-1", "draw": "½-½"}
-    await m.answer("\n".join(f"#{g['id']} {NAMES[g['kind']]} {res[g['result']]}" for g in rows)
-                   or "Hali o‘yin yo‘q")
-
-@router.message(Command("cancel_game"))
-async def cancel(m: Message, command, bot: Bot):
-    member = await bot.get_chat_member(m.chat.id, m.from_user.id)
-    if not is_admin(m.from_user.id, member):
-        return await m.answer("Faqat adminlar uchun")
-    if not (command.args or "").isdecimal():
-        return await m.answer("Misol: /cancel_game 5")
-    n = q("UPDATE games SET status='cancelled' WHERE id=? AND chat=? "
-          "AND status IN ('waiting','active') AND tid IS NULL", int(command.args), m.chat.id).rowcount
-    await m.answer("Bekor qilindi" if n else "O‘yin topilmadi")
-
-@router.message(Command("botstats", "ban", "unban", "broadcast", "maintenance"))
-async def owner(m: Message, command, bot: Bot):
-    if m.from_user.id != OWNER:
-        return await m.answer("Faqat bot egasi uchun")
-    cmd, arg = command.command, (command.args or "").strip()
-    if cmd == "botstats":
-        n = lambda s: one(s)[0]
-        return await m.answer(
-            f"Foydalanuvchilar: {n('SELECT COUNT(*) FROM users')}\n"
-            f"O‘yinlar: {n('SELECT COUNT(*) FROM games')}\n"
-            f"Faol: {n('SELECT COUNT(*) FROM games WHERE status=' + repr('active'))}")
-    if cmd in ("ban", "unban") and arg.isdecimal():
-        n = q("UPDATE users SET banned=? WHERE id=?", int(cmd == "ban"), int(arg)).rowcount
-        return await m.answer("Bajarildi" if n else "Foydalanuvchi topilmadi")
-    if cmd == "maintenance" and arg in ("on", "off"):
-        q("INSERT OR REPLACE INTO settings VALUES('maintenance',?)", arg)
-        return await m.answer("Texnik xizmat: " + arg)
-    if cmd == "broadcast" and arg:
-        sent = 0
-        for row in q("SELECT id FROM users WHERE banned=0").fetchall():
-            try:
-                await bot.send_message(row["id"], arg)
-                sent += 1
-            except Exception:
-                pass  # botni boshlamagan yoki bloklagan
-            await asyncio.sleep(.05)
-        return await m.answer(f"Yuborildi: {sent}")
-    await m.answer("Format noto‘g‘ri, /help ga qarang")
-
-def is_admin(uid, member):
-    return (uid == OWNER or member.status in ("creator", "administrator")
-            or bool(one("SELECT 1 FROM admins WHERE id=?", uid)))
-
-@router.message(Command("newgame", "join", "leave"))
-async def player_cmds(m: Message, command):
-    chat, uid, arg = m.chat.id, m.from_user.id, (command.args or "")
-    if m.chat.type == "private":
-        return await m.answer("Bu buyruq guruhda ishlaydi")
-    if command.command == "newgame":
-        mode = setting(f"mode:{chat}", "")
-        if mode and not muted(chat, uid):
-            return await open_room(m, mode, uid)
-        return await m.answer("Qaysi o‘yin?", reply_markup=Kb(inline_keyboard=[[
-            Btn(text=t, callback_data=f"new:{k}") for k, t in NAMES.items()]]))
-    gid = int(arg) if arg.isdecimal() else None
-    if command.command == "join":
-        row = one("SELECT id FROM games WHERE chat=? AND status='waiting' AND (? IS NULL OR id=?) "
-                  "ORDER BY id DESC", chat, gid, gid)
-        if not row or not join_game(row["id"], chat, uid):
-            return await m.answer("Qo‘shiladigan xona yo‘q")
-        gid = row["id"]
-    else:
-        row = one("SELECT * FROM games WHERE chat=? AND (white=? OR black=?) AND status IN "
-                  "('waiting','active') AND (? IS NULL OR id=?) ORDER BY id DESC",
-                  chat, uid, uid, gid, gid)
-        if not row:
-            return await m.answer("Siz hech qaysi o‘yinda emassiz")
-        gid = row["id"]
-        if row["status"] == "waiting":
-            q("UPDATE games SET status='cancelled' WHERE id=?", gid)
-        else:  # boshlangan o'yindan chiqish = taslim
-            finish(gid, "black" if uid == row["white"] else "white")
-    text, kb = view(gid)
-    await m.answer(text, reply_markup=kb, parse_mode="HTML")
-
-@router.message(Command("create_room", "close_room", "kick_player", "mute_player", "group_stats",
-                        "group_rating", "set_mode", "tournament"))
-async def group_admin(m: Message, command, bot: Bot):
-    chat, cmd, args = m.chat.id, command.command, (command.args or "").split()
-    if m.chat.type == "private":
-        return await m.answer("Bu buyruq guruhda ishlaydi")
-    if not is_admin(m.from_user.id, await bot.get_chat_member(chat, m.from_user.id)):
-        return await m.answer("Faqat adminlar uchun")
-    target = m.reply_to_message.from_user.id if m.reply_to_message else None
-    if cmd == "create_room":
-        kind = args[0] if args else setting(f"mode:{chat}", "chess")
-        if kind in NAMES:
-            return await open_room(m, kind, None)
-    elif cmd == "close_room" and args and args[0].isdecimal():
-        n = q("UPDATE games SET status='cancelled' WHERE id=? AND chat=? AND status='waiting'",
-              int(args[0]), chat).rowcount
-        return await m.answer("Xona yopildi" if n else "Ochiq xona topilmadi")
-    elif cmd == "kick_player" and target:
-        rows = q("SELECT * FROM games WHERE chat=? AND (white=? OR black=?) AND status IN "
-                 "('waiting','ready','active')", chat, target, target).fetchall()
-        for g in rows:
-            if g["tid"]:  # turnirda raqibga g'alaba
-                q("UPDATE games SET status='active' WHERE id=?", g["id"])
-                finish(g["id"], "black" if target == g["white"] else "white")
-            else:
-                q("UPDATE games SET status='cancelled' WHERE id=?", g["id"])
-        return await m.answer(f"Chiqarildi: {len(rows)} o‘yin")
-    elif cmd == "mute_player" and target:
-        mins = int(args[0]) if args and args[0].isdecimal() else 60
-        q("INSERT OR REPLACE INTO mutes VALUES(?,?,?)", chat, target, time.time() + mins * 60)
-        return await m.answer(f"{mins} daqiqa yangi o‘yinlardan cheklandi")
-    elif cmd == "set_mode" and args and args[0] in (*NAMES, "both"):
-        q("INSERT OR REPLACE INTO settings VALUES(?,?)", f"mode:{chat}",
-          "" if args[0] == "both" else args[0])
-        return await m.answer("Rejim: " + args[0])
-    elif cmd == "group_stats":
-        rows = q("SELECT status, COUNT(*) n FROM games WHERE chat=? GROUP BY status", chat).fetchall()
-        labels = {"waiting": "Kutilmoqda", "ready": "Tayyor", "active": "Faol",
-                  "done": "Tugagan", "cancelled": "Bekor qilingan"}
-        return await m.answer("\n".join(f"{labels[r['status']]}: {r['n']}" for r in rows)
-                              or "Hali o‘yin yo‘q")
-    elif cmd == "group_rating":
-        rows = q("SELECT CASE result WHEN 'white' THEN white ELSE black END u, COUNT(*) n FROM games "
-                 "WHERE chat=? AND status='done' AND result!='draw' GROUP BY u ORDER BY n DESC LIMIT 10",
-                 chat).fetchall()
-        return await m.answer("\n".join(f"{i}. {name(r['u'])} — {r['n']} g‘alaba"
-                              for i, r in enumerate(rows, 1)) or "Hali g‘olib yo‘q", parse_mode="HTML")
-    elif cmd == "tournament":
-        return await tournament(m, args)
-    await m.answer("Format: /create_room chess|checkers, /close_room ID, /set_mode "
-                   "chess|checkers|both. Kick va mute: o‘yinchi xabariga javob (reply) qilib yozing.")
-
-async def tournament(m, args):
-    chat, act = m.chat.id, args[0] if args else "status"
-    t = one("SELECT * FROM tours WHERE chat=? ORDER BY id DESC", chat)
-    live = t and t["status"] in ("open", "running")
-    if act == "new" and not live and len(args) > 2 and args[1] in NAMES:
-        tid = q("INSERT INTO tours(chat,kind,name) VALUES(?,?,?)",
-                chat, args[1], " ".join(args[2:])).lastrowid
-        return await m.answer(f"Turnir: {' '.join(args[2:])}", reply_markup=Kb(inline_keyboard=[[
-            Btn(text="Qo‘shilish", callback_data=f"t:join:{tid}"),
-            Btn(text="Chiqish", callback_data=f"t:leave:{tid}")]]))
-    if act == "start" and live and t["status"] == "open":
-        players = json.loads(t["players"])
-        if len(players) < 2:
-            return await m.answer("Kamida 2 o‘yinchi kerak")
-        random.shuffle(players)
-        q("UPDATE tours SET status='running' WHERE id=?", t["id"])
-        return pair(t, players)  # taxtalarni fon vazifasi yuboradi
-    if act == "cancel" and live:
-        q("UPDATE tours SET status='cancelled' WHERE id=?", t["id"])
-        q("UPDATE games SET status='cancelled' WHERE tid=? AND status IN ('ready','active')", t["id"])
-        return await m.answer("Turnir bekor qilindi")
-    if act == "status" and t:
-        lines = [f"{t['name']} ({NAMES[t['kind']]})",
-                 "Ishtirokchilar: " + (", ".join(map(name, json.loads(t["players"]))) or "—")]
-        for x in json.loads(t["round"]):
-            if x < 0:
-                lines.append(f"{name(-x)}: o‘yinsiz o‘tdi")
-            else:
-                g = one("SELECT * FROM games WHERE id=?", x)
-                lines.append(f"#{x}: {name(g['white'])} — {name(g['black'])} {g['result'] or ''}")
-        if t["winner"]:
-            lines.append("🏆 " + name(t["winner"]))
-        return await m.answer("\n".join(lines), parse_mode="HTML")
-    await m.answer("/tournament new chess|checkers NOM, /tournament start, status, cancel")
-
-@router.message(Command("owner", "users", "addadmin", "removeadmin", "restart", "settings"))
-async def owner_more(m: Message, command, dispatcher: Dispatcher):
-    global restart
-    if m.from_user.id != OWNER:
-        return await m.answer("Faqat bot egasi uchun")
-    cmd, args = command.command, (command.args or "").split()
-    if cmd == "users":
-        rows = q("SELECT * FROM users ORDER BY rowid DESC LIMIT 30").fetchall()
-        total = one("SELECT COUNT(*) FROM users")[0]
-        return await m.answer(f"Jami: {total}\n" + "\n".join(f"{r['id']} {r['name']}" for r in rows))
-    if cmd in ("addadmin", "removeadmin") and args and args[0].isdecimal():
-        sql = ("INSERT OR IGNORE INTO admins VALUES(?)" if cmd == "addadmin"
-               else "DELETE FROM admins WHERE id=?")
-        q(sql, int(args[0]))
-        return await m.answer("Bajarildi")
-    if cmd == "restart":
-        if m.date.timestamp() < STARTED - 2:
-            return  # qayta kelgan eski buyruq
-        await m.answer("Qayta ishga tushyapman…")
-        restart = True
-        return await dispatcher.stop_polling()
-    if cmd == "settings":
-        if len(args) == 2 and args[0] == "clock" and args[1].isdecimal() and int(args[1]) > 0:
-            q("INSERT OR REPLACE INTO settings VALUES('clock',?)", str(int(args[1]) * 60))
-        return await m.answer(f"Vaqt: {int(setting('clock', CLOCK)) // 60} daqiqa\n"
-                              f"Texnik xizmat: {setting('maintenance', 'off')}\n"
-                              "O‘zgartirish: /settings clock 5")
-    admins = ", ".join(str(r[0]) for r in q("SELECT id FROM admins")) or "—"
-    await m.answer(f"Ega paneli\nBot adminlari: {admins}\n/botstats /users /broadcast /ban /unban "
-                   "/addadmin /removeadmin /maintenance /settings /restart")
-
-class Guard(BaseMiddleware):
-    async def __call__(self, handler, event, data):
-        u = event.from_user
-        if not u:
-            return
-        if isinstance(event, Message) and not (event.text or "").startswith("/"):
-            return
-        q("INSERT INTO users(id,name) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name",
-          u.id, u.full_name)
-        off = one("SELECT value FROM settings WHERE key='maintenance'")
-        banned = one("SELECT banned FROM users WHERE id=?", u.id)[0]
-        if u.id != OWNER and (banned or off and off[0] == "on"):
-            if isinstance(event, CallbackQuery):
-                await event.answer("Hozircha mumkin emas")
-            return
-        return await handler(event, data)
-
-async def post_ready(bot):
-    for row in q("SELECT id, chat FROM games WHERE status='ready'").fetchall():
-        q("UPDATE games SET status='active', ts=? WHERE id=?", time.time(), row["id"])
-        text, kb = view(row["id"])
-        try:
-            await bot.send_message(row["chat"], text, reply_markup=kb, parse_mode="HTML")
-        except Exception as e:
-            q("UPDATE games SET status='ready' WHERE id=?", row["id"])
-            logging.warning("post: %s", e)
-
-async def tick(bot):
-    """Tayyor turnir o'yinlarini yuboradi va vaqti tugaganlarni e'lon qiladi."""
-    await post_ready(bot)
-    for row in q("SELECT id, chat FROM games WHERE status='active'").fetchall():
-        check_time(row["id"])
-        if one("SELECT status FROM games WHERE id=?", row["id"])[0] == "done":
-            text, kb = view(row["id"])
-            try:
-                await bot.send_message(row["chat"], "⏰ Vaqt tugadi\n" + text,
-                                       reply_markup=kb, parse_mode="HTML")
-            except Exception as e:
-                logging.warning("timeout: %s", e)
-
-async def watch_clocks(bot):
-    while True:
-        try:
-            await tick(bot)
-        except Exception:
-            logging.exception("watch_clocks")  # bitta xato siklni to'xtatmasin
-        await asyncio.sleep(5)
-
-async def main():
-    logging.basicConfig(level=logging.INFO)
-    if not BOT_TOKEN or not OWNER:
-        raise SystemExit(".env faylida BOT_TOKEN va OWNER_ID ni yozing")
-    bot, dp = Bot(BOT_TOKEN), Dispatcher()
-    router.message.middleware(Guard())
-    router.callback_query.middleware(Guard())
-    dp.include_router(router)
-    await bot.set_my_commands([BotCommand(command=c, description=c) for c in
-        ("chess", "checkers", "newgame", "join", "leave", "rating", "stats", "play", "profile", "leaderboard", "history", "rules", "help")])
-    clock_task = asyncio.create_task(watch_clocks(bot))
-    await bot.delete_webhook()  # Lovable webhook polling'ga xalaqit bermasin
-    await dp.start_polling(bot)
-    clock_task.cancel()
-    if restart:
-        db.close()
-        os.execv(sys.executable, [sys.executable] + sys.argv)
-
-if __name__ == "__main__":
-    asyncio.run(main())
+    await m.answer("Vaqt
